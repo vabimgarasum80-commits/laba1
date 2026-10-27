@@ -1,39 +1,96 @@
 import math
 import sqlite3
+import hashlib
+from datetime import datetime, timedelta, timezone
 from collections import Counter
-from flask import Flask, render_template_string, request, redirect, url_for, session, flash
-from werkzeug.security import generate_password_hash, check_password_hash
+from functools import wraps
+from flask import Flask, jsonify, render_template_string, request, redirect, url_for, session, flash
+import jwt
 
 app = Flask(__name__)
 app.secret_key = "cyber_quest_crypto_super_secret_key"
 
-# Повний алфавіт згідно з табл. 1.2 методички (33 літери, індекси 0..32)
+YOUR_FIRST_NAME = "Вадим"
+YOUR_LAST_NAME = "Гарасим"
+YOUR_GROUP_NUMBER = 5
+JWT_SECRET = "VadymHarasym"
+JWT_ALGORITHM = "HS256"
+LAB_USERS = (
+    (4, "Возьний", "Михайло"),
+    (YOUR_GROUP_NUMBER, YOUR_LAST_NAME, YOUR_FIRST_NAME),
+    (6, "Гонтарь", "Маркіян"),
+)
+
 UKR_LOWER = 'абвгґдеєжзиіїйклмнопрстуфхцчшщьюя'
 UKR_UPPER = 'АБВГҐДЕЄЖЗИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯ'
 
 
-# -------------------------------------------------------------
-# 1. БАЗА ДАНИХ З ХЕШУВАННЯМ ПАРОЛІВ
-# -------------------------------------------------------------
 def init_db():
     with sqlite3.connect("database.db") as conn:
         cursor = conn.cursor()
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id INTEGER PRIMARY KEY,
                 username TEXT UNIQUE NOT NULL,
                 password_hash TEXT NOT NULL
             )
         """)
+        cursor.execute("DELETE FROM users WHERE id IN (10, 11, 12)")
+        for user_id, username, first_name in LAB_USERS:
+            cursor.execute(
+                """
+                INSERT INTO users (id, username, password_hash) VALUES (?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    username = excluded.username,
+                    password_hash = excluded.password_hash
+                """,
+                (user_id, username, sha256_password(first_name)),
+            )
         conn.commit()
+
+
+def sha256_password(password):
+    """Повертає SHA-256 без солі згідно з умовою лабораторної."""
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+def find_user(username):
+    with sqlite3.connect("database.db") as conn:
+        return conn.execute(
+            "SELECT id, username, password_hash FROM users WHERE username = ?",
+            (username,),
+        ).fetchone()
+
+
+def create_jwt(user_id, username):
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=user_id)
+    return jwt.encode(
+        {"login": username, "id": user_id, "exp": expires_at},
+        JWT_SECRET,
+        algorithm=JWT_ALGORITHM,
+    )
+
+
+def jwt_required(view):
+    @wraps(view)
+    def wrapped_view(*args, **kwargs):
+        authorization = request.headers.get("Authorization", "")
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            return jsonify(error="Потрібен Bearer token"), 401
+        try:
+            payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        except jwt.ExpiredSignatureError:
+            return jsonify(error="Термін дії токена завершився"), 401
+        except jwt.InvalidTokenError:
+            return jsonify(error="Недійсний JWT token"), 401
+        return view(payload, *args, **kwargs)
+
+    return wrapped_view
 
 
 init_db()
 
-
-# -------------------------------------------------------------
-# 2. КРИПТОАЛГОРИТМИ
-# -------------------------------------------------------------
 def caesar_char(char, shift):
     if char in UKR_LOWER:
         idx = UKR_LOWER.index(char)
@@ -140,10 +197,6 @@ def combined_decrypt(cipher_text, col_count, keyword):
         matrix[r] = "".join(columns[c][r] for c in range(col_count))
     return "".join(matrix).rstrip()
 
-
-# -------------------------------------------------------------
-# 3. HTML / UI ТЕМПЛЕЙТИ (ГЕЙМІФІКОВАНИЙ СТИЛЬ)
-# -------------------------------------------------------------
 AUTH_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="uk">
@@ -227,7 +280,7 @@ AUTH_TEMPLATE = """
             <input type="text" name="username" class="form-control" autocomplete="off" required placeholder="Введіть позивний...">
         </div>
         <div class="mb-4">
-            <label class="form-label text-white-50">СЕКРЕТНИЙ ПАРОЛЬ (HASHED VIA SCRYPT)</label>
+            <label class="form-label text-white-50">СЕКРЕТНИЙ ПАРОЛЬ (HASHED VIA SHA-256)</label>
             <input type="password" name="password" class="form-control" required placeholder="••••••••">
         </div>
         <button type="submit" class="btn btn-cyber w-100 py-2">{{ 'ІНІЦІАЛІЗАЦІЯ ВХОДУ' if mode == 'login' else 'ЗАРЕЄСТРУВАТИ ПРОФІЛЬ' }}</button>
@@ -364,7 +417,7 @@ MAIN_TEMPLATE = """
                 <i class="bi bi-person-fill-gear me-1"></i> ОПЕРАТОР: <b>{{ username }}</b>
             </span>
             <span class="badge bg-dark border border-success text-success px-3 py-2">
-                <i class="bi bi-check-circle-fill me-1"></i> PASSWORDS: HASHED (SCRYPT)
+                <i class="bi bi-check-circle-fill me-1"></i> PASSWORDS: HASHED (SHA-256)
             </span>
             <a href="{{ url_for('logout') }}" class="btn btn-outline-danger btn-sm">
                 <i class="bi bi-power me-1"></i> ВИЙТИ
@@ -568,10 +621,6 @@ MAIN_TEMPLATE = """
 </html>
 """
 
-
-# -------------------------------------------------------------
-# 4. ОБРОБНИКИ МАРШРУТІВ
-# -------------------------------------------------------------
 @app.route("/register", methods=["GET", "POST"])
 def register():
     if request.method == "POST":
@@ -582,13 +631,15 @@ def register():
             flash("Всі поля обов'язкові!", "danger")
             return render_template_string(AUTH_TEMPLATE, mode="register")
 
-        # Хешування пароля функцією Werkzeug (безпечний геш scrypt із сіллю)
-        hashed_pwd = generate_password_hash(password)
+        hashed_pwd = sha256_password(password)
 
         with sqlite3.connect("database.db") as conn:
             cursor = conn.cursor()
             try:
-                cursor.execute("INSERT INTO users (username, password_hash) VALUES (?, ?)", (username, hashed_pwd))
+                cursor.execute(
+                    "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                    (username, hashed_pwd),
+                )
                 conn.commit()
                 flash("Акредитація успішна! Виконайте вхід у термінал.", "info")
                 return redirect(url_for("login"))
@@ -604,19 +655,47 @@ def login():
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "").strip()
 
-        with sqlite3.connect("database.db") as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT password_hash FROM users WHERE username = ?", (username,))
-            row = cursor.fetchone()
-
-            # Безпечна верифікація гешу пароля
-            if row and check_password_hash(row[0], password):
-                session["user"] = username
-                return redirect(url_for("index"))
-            else:
-                flash("Доступ відхилено! Невірний псевдонім або пароль.", "danger")
+        user = find_user(username)
+        if user and user[2] == sha256_password(password):
+            session["user"] = username
+            flash(
+                f"Користувач {username} успішно авторизований на localhost/login.",
+                "success",
+            )
+        else:
+            flash("Доступ відхилено! Невірний псевдонім або пароль.", "danger")
 
     return render_template_string(AUTH_TEMPLATE, mode="login")
+
+
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    """Видає JWT для Postman: {"login": "...", "password": "..."}."""
+    data = request.get_json(silent=True) or request.form
+    username = str(data.get("login", data.get("username", ""))).strip()
+    password = str(data.get("password", ""))
+    user = find_user(username)
+    if not user or user[2] != sha256_password(password):
+        return jsonify(error="Невірний логін або пароль"), 401
+
+    token = create_jwt(user[0], user[1])
+    return jsonify(
+        token=token,
+        token_type="Bearer",
+        login=user[1],
+        id=user[0],
+        expires_in_minutes=user[0],
+    )
+
+
+@app.route("/api/protected")
+@jwt_required
+def api_protected(payload):
+    return jsonify(
+        message="Доступ до захищеного шляху дозволено.",
+        login=payload["login"],
+        id=payload["id"],
+    )
 
 
 @app.route("/logout")
